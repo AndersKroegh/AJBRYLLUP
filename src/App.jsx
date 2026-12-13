@@ -1254,7 +1254,7 @@ function AdminPage({ data, user }) {
                                 </>
                               ) : '—'}
                             </td>
-                            <td className="p-4 text-ink-soft max-w-xs truncate" title={rsvp.message}>{rsvp.message || '—'}</td>
+                            <td className="p-4 text-ink-soft min-w-[12rem] max-w-xs whitespace-pre-line break-words">{rsvp.message || '—'}</td>
                             <td className="p-2 text-right">
                               <button
                                 onClick={() => handleDeleteRsvp(rsvp)}
