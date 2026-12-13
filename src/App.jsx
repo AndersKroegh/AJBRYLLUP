@@ -7,7 +7,7 @@ import {
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
 import {
-  getFirestore, doc, setDoc, collection, addDoc, onSnapshot, updateDoc, deleteDoc, writeBatch
+  initializeFirestore, doc, setDoc, collection, addDoc, onSnapshot, updateDoc, deleteDoc, writeBatch
 } from 'firebase/firestore';
 import { firebaseConfig, appId, DEFAULT_DATA } from './weddingConfig';
 import IntroOverlay from './IntroOverlay';
@@ -16,7 +16,20 @@ import { buildCalendar, downloadIcs } from './calendar';
 // --- FIREBASE SETUP ---
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-const db = getFirestore(app);
+// Long-polling i stedet for streaming: virker også i Messenger/Instagram/Facebooks
+// indbyggede browsere, på firma-/skolenetværk og med visse adblockere, hvor den
+// almindelige streaming-forbindelse ellers bliver hængende eller blokeres.
+const db = initializeFirestore(app, { experimentalForceLongPolling: true });
+
+// Sørg for et (anonymt) login, før vi skriver. Prøver igen, hvis første forsøg fejlede.
+const ensureSignedIn = async () => auth.currentUser ?? (await signInAnonymously(auth)).user;
+
+// Afbryd efter et stykke tid i stedet for at vise "Sender..." for evigt.
+const withTimeout = (promise, ms) =>
+  Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
+  ]);
 
 const NAV_LINKS = [
   { id: 'hjem', label: 'Hjem' },
@@ -184,7 +197,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    signInAnonymously(auth).catch((error) => console.error("Auth error:", error));
+    signInAnonymously(auth).catch((error) => {
+      // Vis siden med standardindhold i stedet for en evig "Et øjeblik"-skærm.
+      // S.U.-formularen prøver at logge ind igen, når der trykkes "Send svar".
+      console.error("Auth error:", error);
+      setWeddingData((prev) => prev ?? DEFAULT_DATA);
+      setLoading(false);
+    });
     const unsubscribe = onAuthStateChanged(auth, (u) => setUser(u));
     return () => unsubscribe();
   }, []);
@@ -231,7 +250,7 @@ export default function App() {
         />
       )}
       {currentView === 'landing'
-        ? <LandingPage data={weddingData} user={user} />
+        ? <LandingPage data={weddingData} />
         : <AdminPage data={weddingData} user={user} />}
     </div>
   );
@@ -358,9 +377,10 @@ function HeroImage({ src }) {
   );
 }
 
-function LandingPage({ data, user }) {
+function LandingPage({ data }) {
   const [rsvpForm, setRsvpForm] = useState(emptyRsvp);
   const [rsvpStatus, setRsvpStatus] = useState('idle');
+  const [rsvpError, setRsvpError] = useState('');
 
   // Hjælpere til per-gæst-listen i S.U.-formularen
   const setGuest = (i, patch) => {
@@ -373,16 +393,19 @@ function LandingPage({ data, user }) {
 
   const handleRsvpSubmit = async (e) => {
     e.preventDefault();
-    if (!user) return;
+    if (rsvpStatus === 'submitting') return;
     setRsvpStatus('submitting');
+    setRsvpError('');
     try {
+      // Tidligere blev der stille returneret her, hvis login ikke var klar.
+      await withTimeout(ensureSignedIn(), 15000);
       const rsvpsRef = collection(db, 'artifacts', appId, 'public', 'data', 'wedding_rsvps');
       // Kun gæster med et navn tælles med; ved afbud gemmes ingen gæsteliste.
       const going = rsvpForm.attending === 'yes';
       const guests = going ? rsvpForm.guests.filter((g) => g.name.trim()) : [];
       // Overnatning/glamping gives kun mening for gæster, der deltager.
       const overnight = going && rsvpForm.overnight;
-      await addDoc(rsvpsRef, {
+      await withTimeout(addDoc(rsvpsRef, {
         name: rsvpForm.name.trim(),
         attending: rsvpForm.attending,
         guests,
@@ -391,12 +414,17 @@ function LandingPage({ data, user }) {
         glamping: overnight ? rsvpForm.glamping : '',
         message: rsvpForm.message.trim(),
         timestamp: new Date().toISOString(),
-      });
+      }), 20000);
       setRsvpStatus('success');
       setRsvpForm(emptyRsvp());
     } catch (error) {
       console.error("Fejl ved afsendelse af S.U.:", error);
       setRsvpStatus('idle');
+      setRsvpError(
+        error?.message === 'timeout' || error?.code === 'unavailable' || error?.code === 'auth/network-request-failed'
+          ? 'Vi kunne ikke få forbindelse. Tjek din internetforbindelse og prøv igen – eller åbn siden i Safari/Chrome i stedet for Messenger/Facebook.'
+          : 'Dit svar blev desværre ikke sendt. Prøv igen om lidt, eller skriv direkte til os.'
+      );
     }
   };
 
@@ -668,6 +696,11 @@ function LandingPage({ data, user }) {
                         placeholder="Vi glæder os..."
                       />
                     </Field>
+                    {rsvpError && (
+                      <p role="alert" className="text-sm text-red-200 bg-red-500/15 border border-red-300/30 rounded-xl px-4 py-3">
+                        {rsvpError}
+                      </p>
+                    )}
                     <button
                       disabled={rsvpStatus === 'submitting'}
                       type="submit"
